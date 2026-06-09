@@ -9,6 +9,11 @@ import { Location } from "./location"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema"
 import { Search } from "./filesystem/search"
 
+export const AppFileSystem = {
+  Service: FSUtil.Service,
+  defaultLayer: FSUtil.defaultLayer,
+}
+
 export const ReadInput = Schema.Struct({
   path: RelativePath,
 })

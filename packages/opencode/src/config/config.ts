@@ -8,7 +8,6 @@ import { mergeDeep } from "remeda"
 import { Global } from "@opencode-ai/core/global"
 import fsNode from "fs/promises"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { Auth } from "../auth"
 import { Env } from "../env"
 import { applyEdits, modify } from "jsonc-parser"
 import { InstallationLocal, InstallationVersion } from "@opencode-ai/core/installation/version"
@@ -25,14 +24,16 @@ import { containsPath, type InstanceContext } from "../project/instance-context"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
+import { InvalidError } from "@opencode-ai/core/v1/config/error"
 import { ConfigAgent } from "./agent"
 import { ConfigCommand } from "./command"
 import { ConfigManaged } from "./managed"
 import { ConfigParse } from "./parse"
 import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
-import { ConfigVariable } from "./variable"
 import { Npm } from "@opencode-ai/core/npm"
+import { Auth } from "@/auth"
+import { Filesystem } from "@/util/filesystem"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 
 // Custom merge function that concatenates array fields instead of replacing them
@@ -60,6 +61,60 @@ function normalizeLoadedConfig(data: unknown) {
   return copy
 }
 
+async function substituteConfig(input: {
+  text: string
+  options: { path: string } | { dir: string; source: string }
+  env?: Record<string, string>
+}) {
+  const text = input.text.replace(/\{env:([^}]+)\}/g, (_, varName) => {
+    return (input.env?.[varName] ?? process.env[varName]) || ""
+  })
+
+  const fileMatches = Array.from(text.matchAll(/\{file:[^}]+\}/g))
+  if (!fileMatches.length) return text
+
+  const configDir = "path" in input.options ? path.dirname(input.options.path) : input.options.dir
+  const configSource = "path" in input.options ? input.options.path : input.options.source
+  let out = ""
+  let cursor = 0
+
+  for (const match of fileMatches) {
+    const token = match[0]
+    const index = match.index!
+    out += text.slice(cursor, index)
+
+    const lineStart = text.lastIndexOf("\n", index - 1) + 1
+    const prefix = text.slice(lineStart, index).trimStart()
+    if (prefix.startsWith("//")) {
+      out += token
+      cursor = index + token.length
+      continue
+    }
+
+    let filePath = token.replace(/^\{file:/, "").replace(/\}$/, "")
+    if (filePath.startsWith("~/")) {
+      filePath = path.join(os.homedir(), filePath.slice(2))
+    }
+
+    const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(configDir, filePath)
+    const fileContent = (
+      await Filesystem.readText(resolvedPath).catch((error: NodeJS.ErrnoException) => {
+        const errMsg = `bad file reference: "${token}"`
+        if (error.code === "ENOENT") {
+          throw new InvalidError({ path: configSource, message: errMsg + ` ${resolvedPath} does not exist` })
+        }
+        throw new InvalidError({ path: configSource, message: errMsg })
+      })
+    ).trim()
+
+    out += JSON.stringify(fileContent).slice(1, -1)
+    cursor = index + token.length
+  }
+
+  out += text.slice(cursor)
+  return out
+}
+
 async function substituteWellKnownRemoteConfig(input: {
   value: unknown
   dir: string
@@ -68,11 +123,12 @@ async function substituteWellKnownRemoteConfig(input: {
 }) {
   if (!isRecord(input.value) || typeof input.value.url !== "string") return undefined
 
-  const url = await ConfigVariable.substitute({
+  const url = await substituteConfig({
     text: input.value.url,
-    type: "virtual",
-    dir: input.dir,
-    source: input.source,
+    options: {
+      dir: input.dir,
+      source: input.source,
+    },
     env: input.env,
   })
   const headers = isRecord(input.value.headers)
@@ -82,11 +138,12 @@ async function substituteWellKnownRemoteConfig(input: {
             .filter((entry): entry is [string, string] => typeof entry[1] === "string")
             .map(async ([key, value]) => [
               key,
-              await ConfigVariable.substitute({
+              await substituteConfig({
                 text: value,
-                type: "virtual",
-                dir: input.dir,
-                source: input.source,
+                options: {
+                  dir: input.dir,
+                  source: input.source,
+                },
                 env: input.env,
               }),
             ]),
@@ -206,13 +263,7 @@ export const layer = Layer.effect(
       env?: Record<string, string>,
     ) {
       const source = "path" in options ? options.path : options.source
-      const expanded = yield* Effect.promise(() =>
-        ConfigVariable.substitute(
-          "path" in options
-            ? { text, type: "path", path: options.path, env }
-            : { text, type: "virtual", ...options, env },
-        ),
-      )
+      const expanded = yield* Effect.promise(() => substituteConfig({ text, options, env }))
       const parsed = ConfigParse.jsonc(expanded, source)
       const data = ConfigParse.schema(ConfigV1.Info, normalizeLoadedConfig(parsed), source)
       if (!("path" in options)) return data
@@ -302,8 +353,6 @@ export const layer = Layer.effect(
 
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
       function* (ctx: InstanceContext) {
-        const auth = yield* authSvc.all().pipe(Effect.orDie)
-
         let result: Info = {}
         const authEnv: Record<string, string> = {}
         const consoleManagedProviders = new Set<string>()
@@ -341,6 +390,8 @@ export const layer = Layer.effect(
           result = mergeConfigConcatArrays(result, next)
           return mergePluginOrigins(source, next.plugin, kind)
         }
+
+        const auth = yield* Effect.orDie(authSvc.all())
 
         for (const [key, value] of Object.entries(auth)) {
           if (value.type === "wellknown") {
@@ -671,6 +722,13 @@ export const defaultLayer = layer.pipe(
   Layer.provide(FetchHttpClient.layer),
 )
 
-export const node = LayerNode.make(layer, [FSUtil.node, Auth.node, Account.node, Env.node, Npm.node, httpClient])
+export const node = LayerNode.make(layer, [
+  FSUtil.node,
+  Auth.node,
+  Account.node,
+  Env.node,
+  Npm.node,
+  httpClient,
+])
 
 export * as Config from "./config"
